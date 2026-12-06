@@ -3,6 +3,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import crypto from "crypto";
 import {
   assertCanTranscribe,
   getPlans,
@@ -57,6 +58,11 @@ app.post("/api/billing/webhook", express.raw({ type: "application/json", limit: 
 app.use(express.json({ limit: "60mb" }));
 app.use(express.urlencoded({ limit: "1mb", extended: true }));
 
+function cloudTranscriptionEnabled() {
+  const k = process.env.GEMINI_API_KEY;
+  return Boolean(k && !k.startsWith("MY_"));
+}
+
 // Shared Gemini Client Helper (Lazy Initialized to prevent startup crashes)
 let aiClient: GoogleGenAI | null = null;
 
@@ -86,6 +92,12 @@ app.post("/api/transcribe", async (req, res) => {
   try {
     const { audio, mimeType, promptContext, targetLanguage } = req.body;
 
+    if (!cloudTranscriptionEnabled()) {
+      return res.status(503).json({
+        error: "Cloud transcription isn't configured on this server. Use the on-device engine instead.",
+        code: "cloud_unavailable",
+      });
+    }
     if (!audio || typeof audio !== "string") {
       return res.status(400).json({ error: "No audio data provided." });
     }
@@ -287,11 +299,50 @@ Additional user request details: ${effectivePrompt || "No additional context."}
   }
 });
 
+// ---------- On-device transcription metering ----------
+// The on-device engine runs in the browser, so the server can only meter it
+// on the client's word. Quota is reserved up front and released if the
+// browser reports that transcription failed.
+
+const localClaims = new Map<string, { refund: () => void; expires: number }>();
+
+app.post("/api/transcribe/claim", (req, res) => {
+  try {
+    const seconds = Number(req.body?.seconds);
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 6 * 3600) {
+      return res.status(400).json({ error: "Invalid clip duration." });
+    }
+    const ent = resolveEntitlement(req);
+    assertCanTranscribe(ent, seconds, { translating: Boolean(req.body?.translating) });
+    const refund = reserveTranscription(ent, seconds);
+    const claimId = crypto.randomUUID();
+    localClaims.set(claimId, { refund, expires: Date.now() + 60 * 60 * 1000 });
+    res.json({ claimId, usage: usageSummary(ent) });
+  } catch (err: any) {
+    if (err instanceof QuotaError) return res.status(err.status).json({ error: err.message, code: err.code });
+    res.status(500).json({ error: "Could not start transcription." });
+  }
+});
+
+app.post("/api/transcribe/release", (req, res) => {
+  const claim = localClaims.get(String(req.body?.claimId || ""));
+  if (claim) {
+    claim.refund();
+    localClaims.delete(String(req.body.claimId));
+  }
+  res.json({ ok: true });
+});
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, c] of localClaims) if (c.expires < now) localClaims.delete(id);
+}, 10 * 60 * 1000).unref();
+
 // ---------- Account / plan ----------
 
 app.get("/api/config", (_req, res) => {
   const plans = getPlans();
-  res.json({ plans, checkoutEnabled: stripeEnabled() });
+  res.json({ plans, checkoutEnabled: stripeEnabled(), cloudTranscription: cloudTranscriptionEnabled() });
 });
 
 app.get("/api/me", (req, res) => {

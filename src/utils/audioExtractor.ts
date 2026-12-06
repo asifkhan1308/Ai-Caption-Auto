@@ -70,25 +70,25 @@ export function bufferToWav(buffer: AudioBuffer): ArrayBuffer {
 }
 
 /**
- * Extracts and downsamples the audio from a video/audio File to a 16kHz Mono WAV base64 string
+ * Decodes a video/audio file and resamples it to 16 kHz mono PCM —
+ * the input format both speech engines expect.
  */
-export async function extractWavAudio(
+export async function decodeTo16kMono(
   file: Blob | File,
   onProgress?: (stage: string, progress: number) => void
-): Promise<{ base64: string; duration: number }> {
+): Promise<{ pcm: Float32Array; buffer: AudioBuffer; duration: number }> {
   onProgress?.("Reading file data...", 10);
-  
   const fileArrayBuffer = await file.arrayBuffer();
-  
+
   onProgress?.("Decoding audio tracks...", 30);
   const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
   const originalCtx = new AudioContextClass();
-  
+
   let decodedBuffer: AudioBuffer;
   try {
     decodedBuffer = await originalCtx.decodeAudioData(fileArrayBuffer);
   } catch (err) {
-    console.warn("Standard decode failed, trying offline audio context decoder...", err);
+    console.warn("Audio decode failed", err);
     throw new Error("Could not decode audio from the uploaded video. Please verify that the file is not corrupted and contains a valid audio track.");
   } finally {
     await originalCtx.close();
@@ -96,29 +96,33 @@ export async function extractWavAudio(
 
   const duration = decodedBuffer.duration;
   const targetSampleRate = 16000;
-  
-  onProgress?.("Resampling audio to 16kHz for AI engine...", 60);
-  
-  // Use OfflineAudioContext for extremely fast downsampling
-  const offlineCtx = new OfflineAudioContext(
-    1, // mono
-    Math.floor(targetSampleRate * duration),
-    targetSampleRate
-  );
-  
-  // Create buffer source
+
+  onProgress?.("Resampling audio to 16kHz...", 60);
+  // OfflineAudioContext downmixes to mono and resamples in one fast pass.
+  const offlineCtx = new OfflineAudioContext(1, Math.max(1, Math.floor(targetSampleRate * duration)), targetSampleRate);
   const bufferSource = offlineCtx.createBufferSource();
   bufferSource.buffer = decodedBuffer;
   bufferSource.connect(offlineCtx.destination);
   bufferSource.start();
-  
   const resampledBuffer = await offlineCtx.startRendering();
-  
+
+  return { pcm: resampledBuffer.getChannelData(0), buffer: resampledBuffer, duration };
+}
+
+/**
+ * Extracts and downsamples the audio from a video/audio File to a 16kHz Mono WAV base64 string
+ * (used by the cloud engine).
+ */
+export async function extractWavAudio(
+  file: Blob | File,
+  onProgress?: (stage: string, progress: number) => void
+): Promise<{ base64: string; duration: number }> {
+  const { buffer: resampledBuffer, duration } = await decodeTo16kMono(file, onProgress);
+
   onProgress?.("Compiling compact WAV container...", 85);
   const wavArrayBuffer = bufferToWav(resampledBuffer);
-  
+
   onProgress?.("Encoding audio payload...", 95);
-  // Convert ArrayBuffer to Base64
   const bytes = new Uint8Array(wavArrayBuffer);
   let binary = "";
   const chunkSize = 8192;
@@ -126,11 +130,7 @@ export async function extractWavAudio(
     binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize)));
   }
   const base64 = btoa(binary);
-  
+
   onProgress?.("Audio extraction successful!", 100);
-  
-  return {
-    base64,
-    duration,
-  };
+  return { base64, duration };
 }

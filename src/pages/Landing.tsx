@@ -17,7 +17,7 @@ const FEATURES = [
   {
     icon: Wand2,
     title: "Word-perfect AI timing",
-    body: "Upload a clip and get punchy 1–3 word captions aligned to speech in seconds. Hinglish and mixed-language audio included.",
+    body: "Upload a clip and get punchy 1–3 word captions aligned to every spoken word. Works with 90+ spoken languages.",
   },
   {
     icon: Palette,
@@ -26,8 +26,8 @@ const FEATURES = [
   },
   {
     icon: Languages,
-    title: "Translate in one click",
-    body: "Turn one video into many markets. Translate captions into 40+ languages with timings preserved.",
+    title: "Private by design",
+    body: "Speech recognition runs right in your browser. Your video and audio never leave your computer.",
   },
   {
     icon: Clapperboard,
@@ -37,7 +37,7 @@ const FEATURES = [
   {
     icon: Film,
     title: "Burned-in video",
-    body: "Render the captioned video right in your browser. Your footage never leaves your computer — only audio is transcribed.",
+    body: "Render the captioned video right in your browser at full resolution, ready to post.",
   },
   {
     icon: Zap,
@@ -49,7 +49,7 @@ const FEATURES = [
 const FAQ = [
   {
     q: "Do you upload my video?",
-    a: "No. Video stays in your browser. We extract a compressed mono audio track and send only that for transcription.",
+    a: "No. Captions are generated on your own device with an open-source speech model that downloads once and is then cached. Your video and audio stay in your browser.",
   },
   {
     q: "How does the After Effects export work?",
@@ -57,7 +57,7 @@ const FAQ = [
   },
   {
     q: "Which languages are supported?",
-    a: "Transcription works for most spoken languages including mixed Hindi-English. Pro can translate captions into 40+ target languages.",
+    a: "Transcription works for 90+ spoken languages, including Hindi, Spanish, Arabic and more. Pro can also translate any spoken language into English captions.",
   },
   {
     q: "Can I cancel anytime?",
@@ -67,6 +67,7 @@ const FAQ = [
 
 export default function Landing() {
   const config = useAppConfig();
+  const cloud = Boolean(config?.cloudTranscription);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const free = config?.plans.free;
@@ -167,7 +168,7 @@ export default function Landing() {
             <h3 className="text-sm font-semibold text-[#0A84FF]">Pro</h3>
             <p className="mt-2 text-4xl font-bold">{pro?.priceLabel ?? "$12/mo"}</p>
             <ul className="mt-6 space-y-2.5 text-xs flex-1">
-              {proFeatureList(pro).map((f) => (
+              {proFeatureList(pro, cloud).map((f) => (
                 <li key={f} className="flex gap-2"><Check className="w-3.5 h-3.5 text-[#30D158] shrink-0" />{f}</li>
               ))}
             </ul>

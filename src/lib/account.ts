@@ -30,6 +30,8 @@ export interface AccountState {
 export interface AppConfig {
   plans: { free: PlanLimits; pro: PlanLimits };
   checkoutEnabled: boolean;
+  /** true when the server has a Gemini key configured */
+  cloudTranscription: boolean;
 }
 
 const LICENSE_KEY = "csp.licenseKey";
