@@ -3,15 +3,59 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import {
+  assertCanTranscribe,
+  getPlans,
+  QuotaError,
+  reserveTranscription,
+  resolveEntitlement,
+  usageSummary,
+} from "./server/plans";
+import { getLicense, pruneUsage, flush } from "./server/store";
+import {
+  claimCheckoutSession,
+  createCheckoutSession,
+  handleWebhookEvent,
+  stripeEnabled,
+  verifyWebhook,
+} from "./server/stripe";
+import { generateAfterEffectsScript } from "./shared/afterEffects";
+import { wavDurationSeconds } from "./server/wav";
 
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
-// Set up JSON body parser with increased limit for audio uploads
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ limit: "50mb", extended: true }));
+// Respect X-Forwarded-For when deployed behind a proxy / load balancer so
+// free-tier metering keys on the real client IP.
+if (process.env.TRUST_PROXY) {
+  app.set("trust proxy", process.env.TRUST_PROXY === "true" ? true : process.env.TRUST_PROXY);
+}
+
+function appUrl(req: express.Request) {
+  return (process.env.APP_URL && !process.env.APP_URL.startsWith("MY_")
+    ? process.env.APP_URL
+    : `${req.protocol}://${req.get("host")}`
+  ).replace(/\/$/, "");
+}
+
+// Stripe webhooks need the raw body for signature verification, so this
+// route is registered BEFORE the JSON body parser.
+app.post("/api/billing/webhook", express.raw({ type: "application/json", limit: "1mb" }), (req, res) => {
+  try {
+    const event = verifyWebhook(req.body as Buffer, req.header("stripe-signature"));
+    handleWebhookEvent(event);
+    res.json({ received: true });
+  } catch (err: any) {
+    console.warn("Webhook rejected:", err.message);
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// 16kHz mono 16-bit WAV ≈ 1.9MB/min; 15 min base64-encoded ≈ 39MB.
+app.use(express.json({ limit: "60mb" }));
+app.use(express.urlencoded({ limit: "1mb", extended: true }));
 
 // Shared Gemini Client Helper (Lazy Initialized to prevent startup crashes)
 let aiClient: GoogleGenAI | null = null;
@@ -38,18 +82,44 @@ function getGeminiClient(): GoogleGenAI {
 
 // API Route for Audio Transcription using Gemini 3.5 Flash
 app.post("/api/transcribe", async (req, res) => {
+  let refund: (() => void) | null = null;
   try {
     const { audio, mimeType, promptContext, targetLanguage } = req.body;
 
-    if (!audio) {
+    if (!audio || typeof audio !== "string") {
       return res.status(400).json({ error: "No audio data provided." });
     }
 
-    let resolvedMimeType = mimeType || "audio/mp3";
+    let resolvedMimeType = mimeType || "audio/wav";
     // Sanitize MIME type (remove charset if appended)
     if (resolvedMimeType.includes(";")) {
       resolvedMimeType = resolvedMimeType.split(";")[0].trim();
     }
+    if (resolvedMimeType !== "audio/wav") {
+      return res.status(400).json({ error: "Audio must be uploaded as 16-bit PCM WAV." });
+    }
+
+    // Server-side metering: the duration comes from the WAV header itself,
+    // so the client can't under-report it.
+    const padding = audio.endsWith("==") ? 2 : audio.endsWith("=") ? 1 : 0;
+    const decodedBytes = Math.floor((audio.length * 3) / 4) - padding;
+    const audioSeconds = wavDurationSeconds(Buffer.from(audio.slice(0, 200), "base64"), decodedBytes);
+    if (audioSeconds === null) {
+      return res.status(400).json({ error: "Could not read the audio track. Please try a different file." });
+    }
+
+    const entitlement = resolveEntitlement(req);
+    const wantsTranslation =
+      Boolean(targetLanguage) &&
+      targetLanguage !== "original" &&
+      targetLanguage !== "Original Spoken Language";
+    assertCanTranscribe(entitlement, audioSeconds, { translating: wantsTranslation });
+    refund = reserveTranscription(entitlement, audioSeconds);
+
+    // Free plan uses the default phrasing; custom instructions are a Pro perk.
+    const effectivePrompt = entitlement.plan.customPrompt
+      ? String(promptContext || "").slice(0, 1000)
+      : "";
 
     const ai = getGeminiClient();
 
@@ -113,12 +183,15 @@ You MUST return a JSON array of caption objects matching this schema:
   }
 ]
 
-Additional user request details: ${promptContext || "No additional context."}
+Additional user request details: ${effectivePrompt || "No additional context."}
 `;
 
     // High resiliency: retry transient Gemini API errors (e.g., 503 high demand or 429 rate limit)
     // Also alternates between gemini-3.5-flash and gemini-3.8-flash on temporary demand spikes
-    const candidateModels = ["gemini-3.5-flash", "gemini-3.8-flash"];
+    const candidateModels = (process.env.GEMINI_MODELS || "gemini-3.5-flash,gemini-3.8-flash")
+      .split(",")
+      .map((m) => m.trim())
+      .filter(Boolean);
     let response;
     let attempt = 0;
     const maxRetries = 3;
@@ -190,15 +263,113 @@ Additional user request details: ${promptContext || "No additional context."}
     }
 
     // Parse and respond with the JSON transcript
-    const transcript = JSON.parse(responseText.trim());
-    res.json({ transcript });
+    const parsed = JSON.parse(responseText.trim());
+    const transcript = (Array.isArray(parsed) ? parsed : [])
+      .filter((c: any) => c && typeof c.text === "string")
+      .map((c: any) => ({
+        text: c.text,
+        start: Math.max(0, Number(c.start) || 0),
+        end: Math.max(0, Number(c.end) || 0),
+      }));
+
+    refund = null; // success: keep the reservation
+    res.json({ transcript, usage: usageSummary(entitlement) });
 
   } catch (error: any) {
+    refund?.();
+    if (error instanceof QuotaError) {
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
     console.error("Transcription error:", error);
     res.status(500).json({
       error: error.message || "An error occurred during audio transcription.",
-      details: error.stack || ""
     });
+  }
+});
+
+// ---------- Account / plan ----------
+
+app.get("/api/config", (_req, res) => {
+  const plans = getPlans();
+  res.json({ plans, checkoutEnabled: stripeEnabled() });
+});
+
+app.get("/api/me", (req, res) => {
+  const ent = resolveEntitlement(req);
+  const supplied = req.header("x-license-key");
+  const lic = supplied ? getLicense(supplied) : null;
+  res.json({
+    plan: ent.plan,
+    usage: usageSummary(ent),
+    license: ent.license
+      ? { key: ent.license.key, email: ent.license.email, status: ent.license.status }
+      : null,
+    licenseError: supplied && (!lic || lic.status !== "active")
+      ? lic?.status === "revoked"
+        ? "This license has been cancelled or refunded."
+        : "License key not recognised."
+      : null,
+  });
+});
+
+// ---------- Billing ----------
+
+app.post("/api/billing/checkout", async (req, res) => {
+  if (!stripeEnabled()) {
+    return res.status(503).json({ error: "Online checkout isn't configured yet. Please contact the seller for a license key." });
+  }
+  try {
+    res.json({ url: await createCheckoutSession(appUrl(req)) });
+  } catch (err: any) {
+    console.error("Checkout error:", err);
+    res.status(502).json({ error: err.message || "Could not start checkout." });
+  }
+});
+
+app.get("/api/billing/claim", async (req, res) => {
+  if (!stripeEnabled()) return res.status(503).json({ error: "Checkout is not configured." });
+  try {
+    const lic = await claimCheckoutSession(String(req.query.session_id || ""));
+    res.json({ key: lic.key, email: lic.email });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || "Could not verify payment." });
+  }
+});
+
+// ---------- Pro exports ----------
+
+app.post("/api/export/after-effects", (req, res) => {
+  const ent = resolveEntitlement(req);
+  if (!ent.plan.afterEffectsExport) {
+    return res.status(402).json({ error: "After Effects export is a Pro feature.", code: "pro_required" });
+  }
+  const { captions, style, width, height, fps, duration, projectName } = req.body || {};
+  if (!Array.isArray(captions) || captions.length === 0 || !style || typeof style !== "object") {
+    return res.status(400).json({ error: "Captions and style are required." });
+  }
+  if (captions.length > 5000) {
+    return res.status(413).json({ error: "Too many captions for a single export." });
+  }
+  try {
+    const script = generateAfterEffectsScript({
+      captions: captions.map((c: any, i: number) => ({
+        id: String(c.id ?? i),
+        text: String(c.text ?? "").slice(0, 500),
+        start: Number(c.start) || 0,
+        end: Number(c.end) || 0,
+      })),
+      style,
+      width: Number(width) || 1080,
+      height: Number(height) || 1920,
+      fps: Number(fps) || 30,
+      duration: Number(duration) || 0,
+      projectName: typeof projectName === "string" ? projectName : undefined,
+    });
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.send(script);
+  } catch (err: any) {
+    console.error("AE export error:", err);
+    res.status(500).json({ error: "Could not generate the After Effects script." });
   }
 });
 
@@ -206,6 +377,16 @@ Additional user request details: ${promptContext || "No additional context."}
 app.get("/api/health", (req, res) => {
   res.json({ status: "healthy", time: new Date() });
 });
+
+// Housekeeping
+pruneUsage();
+setInterval(pruneUsage, 6 * 60 * 60 * 1000).unref();
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    flush();
+    process.exit(0);
+  });
+}
 
 async function startServer() {
   // Vite integration for dev server

@@ -1,6 +1,6 @@
 {
-  "name": "AI Auto Captioner",
-  "description": "Generate, edit, and export animated, high-engagement captions for short-form video content with support for multi-lingual speech, Hinglish, auto-emojis, and premium styled presets.",
+  "name": "Caption Studio Pro",
+  "description": "Generate, edit, and export animated, high-engagement captions for short-form video, with multilingual speech, Hinglish, styled presets, and After Effects export.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
