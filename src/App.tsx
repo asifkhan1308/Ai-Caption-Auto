@@ -1,10 +1,13 @@
 import React, { useState, useRef } from "react";
 import { CaptionItem, PresetStyle, VideoMetadata } from "./types";
 import { DEFAULT_PRESETS } from "./constants/presets";
-import { extractWavAudio } from "./utils/audioExtractor";
+import { decodeTo16kMono, extractWavAudio } from "./utils/audioExtractor";
+import { LOCAL_MODELS, SPOKEN_LANGUAGES, transcribeLocally, WhisperModelSize } from "./lib/localTranscriber";
 import StyleSidebar from "./components/StyleSidebar";
 import VideoCanvasPreview from "./components/VideoCanvasPreview";
 import CaptionsEditor from "./components/CaptionsEditor";
+import UpgradeModal from "./components/UpgradeModal";
+import { authHeaders, useAccount, useAppConfig } from "./lib/account";
 import {
   Upload,
   Download,
@@ -14,6 +17,11 @@ import {
   AlertCircle,
   Languages,
   RefreshCw,
+  Lock,
+  Clapperboard,
+  Sparkles,
+  Cpu,
+  Cloud,
 } from "lucide-react";
 import { TARGET_LANGUAGES } from "./constants/languages";
 
@@ -70,10 +78,49 @@ export default function App() {
   );
   const [targetLanguage, setTargetLanguage] = useState<string>("original");
   const cachedAudioBase64Ref = useRef<string | null>(null);
+  const cachedPcmRef = useRef<{ pcm: Float32Array; duration: number } | null>(null);
+
+  // Speech engine: on-device Whisper (no API key) or cloud Gemini (if configured)
+  const [enginePref, setEnginePref] = useState<"local" | "cloud">(
+    () => (localStorage.getItem("csp.engine") as "local" | "cloud") || "local"
+  );
+  const [localModel, setLocalModel] = useState<WhisperModelSize>(
+    () => (localStorage.getItem("csp.localModel") as WhisperModelSize) || "base"
+  );
 
   // Export states
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [isExportingAE, setIsExportingAE] = useState(false);
+
+  // Plan / billing
+  const appConfig = useAppConfig();
+  const { account, refresh: refreshAccount, isPro } = useAccount();
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const [upgradeReason, setUpgradeReason] = useState<string | null>(null);
+  const engine: "local" | "cloud" = enginePref === "cloud" && appConfig?.cloudTranscription ? "cloud" : "local";
+  const chooseEngine = (e: "local" | "cloud") => {
+    setEnginePref(e);
+    localStorage.setItem("csp.engine", e);
+    if (e === "local" && targetLanguage !== "original" && targetLanguage !== "English") setTargetLanguage("original");
+  };
+  const [spokenLanguage, setSpokenLanguage] = useState<string>(
+    () => localStorage.getItem("csp.spokenLanguage") || "auto"
+  );
+  const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
+  const chooseSpokenLanguage = (code: string) => {
+    setSpokenLanguage(code);
+    localStorage.setItem("csp.spokenLanguage", code);
+  };
+  const chooseLocalModel = (m: WhisperModelSize) => {
+    setLocalModel(m);
+    localStorage.setItem("csp.localModel", m);
+  };
+
+  const openUpgrade = (reason: string | null = null) => {
+    setUpgradeReason(reason);
+    setUpgradeOpen(true);
+  };
 
   // Shared refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -93,6 +140,7 @@ export default function App() {
       return;
     }
     cachedAudioBase64Ref.current = null;
+    cachedPcmRef.current = null;
     setVideoFile(file);
     setVideoUrl(null);
     setCaptions([]);
@@ -162,6 +210,45 @@ export default function App() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  };
+
+  const exportAfterEffects = async () => {
+    if (!isPro) {
+      openUpgrade("After Effects export is part of Pro.");
+      return;
+    }
+    setIsExportingAE(true);
+    try {
+      const video = videoRef.current;
+      const res = await fetch("/api/export/after-effects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          captions,
+          style: currentStyle,
+          width: video?.videoWidth || videoMeta?.width || 1080,
+          height: video?.videoHeight || videoMeta?.height || 1920,
+          fps: 30,
+          duration: video?.duration || videoMeta?.duration || 0,
+          projectName: videoMeta?.name?.replace(/\.[^/.]+$/, "") || "Captions",
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data.code === "pro_required") {
+          openUpgrade(data.error);
+          return;
+        }
+        throw new Error(data.error || "After Effects export failed.");
+      }
+      const script = await res.text();
+      const baseName = videoFile ? videoFile.name.replace(/\.[^/.]+$/, "") : "captions";
+      triggerDownload(script, `${baseName}_captions_AE.jsx`, "application/javascript");
+    } catch (err: any) {
+      setApiError(err.message || "After Effects export failed.");
+    } finally {
+      setIsExportingAE(false);
+    }
   };
 
   const handleExportVideo = async () => {
@@ -282,10 +369,10 @@ export default function App() {
     setApiError(null);
     setTranscribeProgress(0);
 
+    let claimId: string | null = null;
     try {
-      let base64Audio = cachedAudioBase64Ref.current;
-
-      if (file || !base64Audio) {
+      // Resolve the source media (uploaded file, or the demo clip)
+      const resolveSource = async (): Promise<Blob | File> => {
         let sourceFile: Blob | File | null = file || videoFile;
         if (!sourceFile && videoUrl) {
           try {
@@ -297,50 +384,107 @@ export default function App() {
             console.warn("Could not fetch remote video directly", e);
           }
         }
-
         if (!sourceFile) {
           throw new Error("No video or audio source found. Please upload a video file.");
         }
+        return sourceFile;
+      };
 
-        const { base64 } = await extractWavAudio(sourceFile, (stage, prog) => {
-          setTranscribeStage(stage);
-          setTranscribeProgress(Math.min(75, prog));
+      const handleQuotaError = (errorData: any) => {
+        if (["quota_exceeded", "pro_required", "clip_too_long"].includes(errorData.code) && !isPro) {
+          openUpgrade(errorData.error);
+        }
+      };
+
+      let transcript: { text: string; start: number; end: number }[];
+
+      if (engine === "local") {
+        if (isTranslating && langToUse !== "English") {
+          throw new Error("The on-device engine can translate into English only. Choose English or Original.");
+        }
+        if (file || !cachedPcmRef.current) {
+          const src = await resolveSource();
+          const { pcm, duration } = await decodeTo16kMono(src, (stage, prog) => {
+            setTranscribeStage(stage);
+            setTranscribeProgress(Math.min(20, prog / 4));
+          });
+          cachedPcmRef.current = { pcm, duration };
+        }
+        const { pcm, duration } = cachedPcmRef.current!;
+
+        // Plan limits still apply to on-device transcription.
+        const claimRes = await fetch("/api/transcribe/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ seconds: duration, translating: isTranslating }),
+        });
+        const claimData = await claimRes.json().catch(() => ({}));
+        if (!claimRes.ok) {
+          handleQuotaError(claimData);
+          throw new Error(claimData.error || "Could not start transcription.");
+        }
+        claimId = claimData.claimId;
+
+        const local = await transcribeLocally(pcm, {
+          model: localModel,
+          translateToEnglish: isTranslating,
+          language: spokenLanguage,
+          onProgress: (stage, prog) => {
+            setTranscribeStage(stage);
+            // 20–95%: model download, then inference
+            setTranscribeProgress(prog >= 100 ? 95 : 20 + Math.round(prog * 0.7));
+          },
+        });
+        transcript = local.captions;
+        setDetectedLanguage(spokenLanguage === "auto" ? local.language : null);
+        if (transcript.length === 0) {
+          throw new Error("No speech was detected in this clip.");
+        }
+        claimId = null; // success: keep the usage
+      } else {
+        let base64Audio = cachedAudioBase64Ref.current;
+        if (file || !base64Audio) {
+          const src = await resolveSource();
+          const { base64 } = await extractWavAudio(src, (stage, prog) => {
+            setTranscribeStage(stage);
+            setTranscribeProgress(Math.min(75, prog));
+          });
+          cachedAudioBase64Ref.current = base64;
+          base64Audio = base64;
+        }
+
+        const stageMsg = isTranslating
+          ? `Translating dialogue into ${langToUse}...`
+          : "Transcribing speech and aligning word timestamps...";
+        setTranscribeStage(stageMsg);
+        setTranscribeProgress(80);
+
+        const response = await fetch("/api/transcribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({
+            audio: base64Audio,
+            mimeType: "audio/wav",
+            promptContext: customPrompt,
+            targetLanguage: langToUse,
+          }),
         });
 
-        cachedAudioBase64Ref.current = base64;
-        base64Audio = base64;
-      }
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          handleQuotaError(errorData);
+          throw new Error(errorData.error || "Failed to transcribe audio.");
+        }
 
-      const stageMsg = isTranslating
-        ? `Translating dialogue into ${langToUse}...`
-        : "Transcribing speech and aligning word timestamps...";
-      setTranscribeStage(stageMsg);
-      setTranscribeProgress(80);
-
-      const response = await fetch("/api/transcribe", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audio: base64Audio,
-          mimeType: "audio/wav",
-          promptContext: customPrompt,
-          targetLanguage: langToUse,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || "Failed to transcribe audio.");
-      }
-
-      const { transcript } = await response.json();
-
-      if (!transcript || !Array.isArray(transcript)) {
-        throw new Error("Invalid transcription format returned by the server.");
+        const data = await response.json();
+        transcript = data.transcript;
+        if (!transcript || !Array.isArray(transcript)) {
+          throw new Error("Invalid transcription format returned by the server.");
+        }
       }
 
       const formattedCaptions: CaptionItem[] = transcript.map((item: any, idx: number) => ({
-        id: `gemini_word_${idx}_${Date.now()}`,
+        id: `cap_${idx}_${Date.now()}`,
         text: item.text,
         start: parseFloat(item.start),
         end: parseFloat(item.end),
@@ -357,12 +501,17 @@ export default function App() {
       handleSeek(0);
     } catch (err: any) {
       console.error("Master transcription failure:", err);
-      setApiError(
-        err.message ||
-          "An unexpected error occurred. Verify GEMINI_API_KEY in the Settings > Secrets panel."
-      );
+      if (claimId) {
+        fetch("/api/transcribe/release", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ claimId }),
+        }).catch(() => {});
+      }
+      setApiError(err.message || "An unexpected error occurred during transcription.");
     } finally {
       setIsTranscribing(false);
+      refreshAccount();
     }
   };
 
@@ -392,7 +541,7 @@ export default function App() {
         <div className="max-w-[1440px] mx-auto px-6 h-14 flex items-center justify-between gap-8">
           {/* Zone 1: Single Brand Wordmark */}
           <a
-            href="#studio"
+            href="/"
             className="text-base font-semibold tracking-tight text-[#F5F5F7] whitespace-nowrap shrink-0"
           >
             Caption Studio Pro
@@ -437,8 +586,27 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 Primary Action CTA */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Plan status + Primary Action CTA */}
+          <div className="flex items-center gap-3 shrink-0">
+            {account && (
+              <button
+                type="button"
+                onClick={() => openUpgrade()}
+                className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                  isPro
+                    ? "border-[#FFD60A]/40 text-[#FFD60A] hover:bg-[#FFD60A]/10"
+                    : "border-white/[0.1] text-[#F5F5F7] hover:bg-white/[0.06]"
+                }`}
+                title={isPro ? "Manage license" : "Upgrade to Pro"}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {isPro ? "Pro" : "Upgrade"}
+                <span className="text-[#86868B] font-mono tabular-nums">
+                  {account.usage.used}/{account.usage.limit}
+                  {account.usage.unit === "minutes" ? " min" : " today"}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleExportVideo}
@@ -506,6 +674,7 @@ export default function App() {
               onVideoLoad={setVideoMeta}
               isExporting={isExporting}
               exportProgress={exportProgress}
+              watermark={account ? account.plan.watermark : true}
             />
           </div>
 
@@ -527,6 +696,97 @@ export default function App() {
               )}
             </div>
 
+            {/* Speech engine picker */}
+            <div className="flex flex-col gap-2">
+              {appConfig && (
+                <div className="grid grid-cols-2 gap-1 p-1 bg-[#2C2C2E]/60 rounded-xl border border-white/[0.06]">
+                  {(
+                    [
+                      { id: "local", label: "Whisper", sub: "On-device · free · private", icon: Cpu },
+                      {
+                        id: "cloud",
+                        label: "Gemini",
+                        sub: appConfig.cloudTranscription ? "Cloud · best for Hinglish" : "Not enabled",
+                        icon: Cloud,
+                      },
+                    ] as const
+                  ).map(({ id, label, sub, icon: Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => chooseEngine(id)}
+                      disabled={isTranscribing || isExporting || (id === "cloud" && !appConfig.cloudTranscription)}
+                      title={
+                        id === "cloud" && !appConfig.cloudTranscription
+                          ? "The site owner hasn't added a Gemini API key, so only on-device Whisper is available."
+                          : undefined
+                      }
+                      className={`flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-medium transition cursor-pointer disabled:opacity-50 ${
+                        engine === id ? "bg-[#3A3A3C] text-[#F5F5F7]" : "text-[#86868B] hover:text-[#F5F5F7]"
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      {label}
+                      <span className="text-[10px] text-[#86868B] font-normal">{sub}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {engine === "local" && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-[#86868B] flex items-center gap-1.5">
+                      <Cpu className="w-3.5 h-3.5" /> On-device model
+                    </label>
+                    <span className="text-[11px] text-[#86868B]">Runs in your browser · no upload</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {LOCAL_MODELS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => chooseLocalModel(m.id)}
+                        disabled={isTranscribing || isExporting}
+                        title={m.note}
+                        className={`flex flex-col items-start px-3 py-2 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 ${
+                          localModel === m.id
+                            ? "border-[#0A84FF] bg-[#0A84FF]/10"
+                            : "border-white/[0.08] bg-[#2C2C2E] hover:border-white/20"
+                        }`}
+                      >
+                        <span className="text-xs font-medium text-[#F5F5F7]">{m.label}</span>
+                        <span className="text-[10px] text-[#86868B]">{m.size} · {m.note}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2 mt-1">
+                    <label htmlFor="spoken-language" className="text-xs font-medium text-[#86868B] whitespace-nowrap">
+                      Spoken language
+                    </label>
+                    <select
+                      id="spoken-language"
+                      value={spokenLanguage}
+                      onChange={(e) => chooseSpokenLanguage(e.target.value)}
+                      disabled={isTranscribing || isExporting}
+                      className="flex-1 bg-[#2C2C2E] border border-white/[0.08] text-[#F5F5F7] text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-[#0A84FF] cursor-pointer disabled:opacity-50"
+                    >
+                      {SPOKEN_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code} className="bg-[#1C1C1E]">
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                    {detectedLanguage && spokenLanguage === "auto" && (
+                      <span className="text-[11px] text-[#30D158] whitespace-nowrap">
+                        Detected: {SPOKEN_LANGUAGES.find((l) => l.code === detectedLanguage)?.name ?? detectedLanguage}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[#86868B]">The model downloads once, then works from cache.</p>
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Target Language Selector */}
               <div className="flex flex-col gap-1.5">
@@ -541,7 +801,13 @@ export default function App() {
                 <div className="relative">
                   <select
                     value={targetLanguage}
-                    onChange={(e) => setTargetLanguage(e.target.value)}
+                    onChange={(e) => {
+                      if (!isPro && e.target.value !== "original") {
+                        openUpgrade("Translating captions into other languages is a Pro feature.");
+                        return;
+                      }
+                      setTargetLanguage(e.target.value);
+                    }}
                     disabled={isTranscribing || isExporting}
                     className="w-full bg-[#2C2C2E] border border-white/[0.08] hover:border-white/15 text-[#F5F5F7] text-xs rounded-xl px-3.5 py-2.5 pr-9 appearance-none focus:outline-none focus:border-[#0A84FF] transition cursor-pointer font-medium disabled:opacity-50"
                     aria-label="Select target transcription or translation language"
@@ -550,6 +816,7 @@ export default function App() {
                       <option
                         key={lang.code}
                         value={lang.code}
+                        disabled={engine === "local" && lang.code !== "original" && lang.code !== "English"}
                         className="bg-[#1C1C1E] text-[#F5F5F7] py-1"
                       >
                         [{lang.regionCode}] {lang.name}{" "}
@@ -564,6 +831,9 @@ export default function App() {
                   </div>
                 </div>
                 <p className="text-[11px] text-[#86868B] leading-relaxed">
+                  {engine === "local" && (
+                    <span className="block">On-device: original language, or translate to English.</span>
+                  )}
                   {targetLanguage !== "original"
                     ? `Translates spoken audio directly into ${targetLanguage} with synchronized word timing.`
                     : "Transcribes dialogue in its original spoken language without translation."}
@@ -572,13 +842,23 @@ export default function App() {
 
               {/* Prompt Instructions */}
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-[#86868B]">
+                <label className="text-xs font-medium text-[#86868B] flex items-center gap-1.5">
                   Phrasing & Dialect Instructions
+                  {engine === "local" && <span className="text-[10px] text-[#86868B]">(Gemini only)</span>}
+                  {engine === "cloud" && !isPro && (
+                    <button
+                      type="button"
+                      onClick={() => openUpgrade("Custom phrasing instructions are a Pro feature.")}
+                      className="inline-flex items-center gap-1 text-[10px] text-[#FFD60A] cursor-pointer"
+                    >
+                      <Lock className="w-3 h-3" /> Pro
+                    </button>
+                  )}
                 </label>
                 <textarea
                   value={customPrompt}
                   onChange={(e) => setCustomPrompt(e.target.value)}
-                  disabled={isTranscribing || isExporting}
+                  disabled={isTranscribing || isExporting || !isPro || engine === "local"}
                   placeholder="e.g., Short 1-2 word punchy phrases, Hinglish phrasing, clean punctuation..."
                   className="w-full h-[76px] bg-[#2C2C2E] border border-white/[0.08] text-[#F5F5F7] text-xs rounded-xl p-3 focus:outline-none focus:border-[#0A84FF] resize-none font-normal placeholder-[#86868B] disabled:opacity-50"
                 />
@@ -742,6 +1022,14 @@ export default function App() {
                     30 fps · VP9
                   </span>
                 </div>
+                {!isPro && (
+                  <p className="text-[11px] text-[#FFD60A]">
+                    Free exports include a small watermark.{" "}
+                    <button type="button" onClick={() => openUpgrade()} className="underline cursor-pointer">
+                      Remove it with Pro
+                    </button>
+                  </p>
+                )}
                 <p className="text-xs text-[#86868B] leading-relaxed">
                   Captures the live canvas stream with your selected font, colors, and{" "}
                   <span className="text-[#F5F5F7] font-medium">
@@ -758,6 +1046,34 @@ export default function App() {
                 >
                   <Video className="w-4 h-4" />
                   <span>Render & Download 1080p Video</span>
+                </button>
+              </div>
+
+              {/* After Effects Export (Pro) */}
+              <div className="bg-[#2C2C2E]/60 border border-white/[0.06] rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#F5F5F7] flex items-center gap-1.5">
+                    <Clapperboard className="w-3.5 h-3.5 text-[#BF5AF2]" />
+                    After Effects Layers (.jsx)
+                  </span>
+                  {!isPro && (
+                    <span className="flex items-center gap-1 text-[10px] font-semibold text-[#FFD60A]">
+                      <Lock className="w-3 h-3" /> PRO
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-[#86868B] leading-relaxed">
+                  Rebuilds every caption as a native, animated text layer. In After Effects:{" "}
+                  <span className="text-[#F5F5F7]">File › Scripts › Run Script File</span>.
+                </p>
+                <button
+                  type="button"
+                  onClick={exportAfterEffects}
+                  disabled={isTranscribing || isExporting || isExportingAE || captions.length === 0}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-[#2C2C2E] hover:bg-[#3A3A3C] border border-white/[0.08] disabled:opacity-40 text-[#F5F5F7] font-medium text-xs rounded-xl transition cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isExportingAE ? "Generating script…" : "Download After Effects Script"}</span>
                 </button>
               </div>
 
@@ -838,7 +1154,7 @@ export default function App() {
                 onClick={handleExportVideo}
                 disabled={isTranscribing || isExporting || captions.length === 0}
                 className="flex items-center gap-2 py-2 px-4 bg-[#0A84FF] hover:bg-[#0071E3] disabled:opacity-40 text-white font-medium text-xs rounded-xl transition active:scale-[0.98] cursor-pointer shadow-sm"
-                id="export-video-big-btn"
+                id="export-video-dock-btn"
               >
                 <Video className="w-3.5 h-3.5" />
                 <span>Render 1080p Video</span>
@@ -847,6 +1163,14 @@ export default function App() {
           )}
         </div>
       </main>
+
+      <UpgradeModal
+        open={upgradeOpen}
+        onClose={() => setUpgradeOpen(false)}
+        reason={upgradeReason}
+        config={appConfig}
+        account={account}
+      />
 
       {/* Quiet Studio Footer */}
       <footer className="w-full border-t border-white/[0.06] bg-[#000000] py-4 mt-auto select-none">

@@ -16,6 +16,8 @@ interface VideoCanvasPreviewProps {
   onVideoLoad: (metadata: VideoMetadata) => void;
   isExporting: boolean;
   exportProgress: number;
+  /** Draw a brand watermark (free plan). */
+  watermark?: boolean;
 }
 
 export default function VideoCanvasPreview({
@@ -32,6 +34,7 @@ export default function VideoCanvasPreview({
   onVideoLoad,
   isExporting,
   exportProgress,
+  watermark = false,
 }: VideoCanvasPreviewProps) {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -142,14 +145,26 @@ export default function VideoCanvasPreview({
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
       if (!ctx) return;
 
-      // Ensure canvas internal resolution matches display size
-      if (canvas.width !== dimensions.width || canvas.height !== dimensions.height) {
-        canvas.width = dimensions.width;
-        canvas.height = dimensions.height;
+      // Preview renders at display size; export renders at the source video's
+      // native resolution (long edge capped at 1920px) for a crisp master.
+      let targetW = dimensions.width;
+      let targetH = dimensions.height;
+      if (isExporting && video.videoWidth > 0 && video.videoHeight > 0) {
+        const cap = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
+        // even dimensions keep video encoders happy
+        targetW = Math.round((video.videoWidth * cap) / 2) * 2;
+        targetH = Math.round((video.videoHeight * cap) / 2) * 2;
+      }
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
 
       const cw = canvas.width;
       const ch = canvas.height;
+      // Style values in raw pixels were tuned against the on-screen preview;
+      // scale them so exports look identical at higher resolution.
+      const px = ch / Math.max(1, dimensions.height);
 
       // 1. Draw current video frame onto canvas
       try {
@@ -191,7 +206,7 @@ export default function VideoCanvasPreview({
 
         if ("letterSpacing" in ctx && style.letterSpacing !== undefined) {
           try {
-            (ctx as any).letterSpacing = `${style.letterSpacing}px`;
+            (ctx as any).letterSpacing = `${style.letterSpacing * px}px`;
           } catch {
             // ignore if unsupported
           }
@@ -365,7 +380,7 @@ export default function VideoCanvasPreview({
 
         if (animBlurPx > 0.2) {
           try {
-            ctx.filter = `blur(${animBlurPx.toFixed(1)}px)`;
+            ctx.filter = `blur(${(animBlurPx * px).toFixed(1)}px)`;
           } catch {
             // ignore if unsupported
           }
@@ -413,9 +428,9 @@ export default function VideoCanvasPreview({
         ctx.save();
         if (dynamicShadowBlur > 0 || style.shadowOffsetX !== 0 || style.shadowOffsetY !== 0) {
           ctx.shadowColor = style.shadowColor;
-          ctx.shadowBlur = dynamicShadowBlur;
-          ctx.shadowOffsetX = style.shadowOffsetX ?? 0;
-          ctx.shadowOffsetY = style.shadowOffsetY ?? (ch * 0.005);
+          ctx.shadowBlur = dynamicShadowBlur * px;
+          ctx.shadowOffsetX = (style.shadowOffsetX ?? 0) * px;
+          ctx.shadowOffsetY = style.shadowOffsetY !== undefined ? style.shadowOffsetY * px : ch * 0.005;
         }
 
         // Draw Stroke (Outline text)
@@ -449,6 +464,20 @@ export default function VideoCanvasPreview({
         ctx.restore(); // Subtitle transform save
       }
 
+      // 4. Free-plan watermark (always drawn last, above captions)
+      if (watermark) {
+        const wmSize = Math.max(11, Math.round(Math.min(cw, ch) * 0.032));
+        ctx.save();
+        ctx.font = `600 ${wmSize}px -apple-system, "Plus Jakarta Sans", system-ui, sans-serif`;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "bottom";
+        ctx.shadowColor = "rgba(0,0,0,0.6)";
+        ctx.shadowBlur = wmSize * 0.4;
+        ctx.fillStyle = "rgba(255,255,255,0.72)";
+        ctx.fillText("Made with Caption Studio Pro", cw - wmSize * 0.9, ch - wmSize * 0.9);
+        ctx.restore();
+      }
+
       animationFrameRef.current = requestAnimationFrame(renderLoop);
     };
 
@@ -460,7 +489,7 @@ export default function VideoCanvasPreview({
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [dimensions, videoLoaded, captions, style, isExporting]);
+  }, [dimensions, videoLoaded, captions, style, isExporting, watermark]);
 
   const togglePlayback = () => {
     const video = localVideoRef.current;

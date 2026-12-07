@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Caption Studio Pro</title>
+  <link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">Caption Studio <b>Pro</b></div>
+    <button id="plan-badge" class="badge" title="Account">…</button>
+  </header>
+
+  <details id="account" class="card">
+    <summary>Account &amp; server</summary>
+    <label>Server URL <input id="server-url" type="url" spellcheck="false" placeholder="https://your-domain.com" /></label>
+    <label>License key <input id="license-key" spellcheck="false" placeholder="CSP-XXXX-XXXX-XXXX-XXXX" /></label>
+    <div class="row">
+      <button id="save-account" class="secondary">Save</button>
+      <button id="buy" class="link">Get a Pro license ↗</button>
+    </div>
+    <p id="account-msg" class="hint"></p>
+  </details>
+
+  <section class="card">
+    <div class="row between">
+      <h2>1 · Composition</h2>
+      <button id="refresh-comp" class="link">Refresh</button>
+    </div>
+    <p id="comp-info" class="hint">Open a composition with audio.</p>
+  </section>
+
+  <section class="card">
+    <h2>2 · Transcribe</h2>
+    <div class="seg" role="radiogroup" aria-label="Speech engine">
+      <label><input type="radio" name="engine" value="whisper" checked /> <span>Whisper</span></label>
+      <label><input type="radio" name="engine" value="gemini" /> <span>Gemini</span></label>
+    </div>
+    <div id="whisper-opts">
+      <div class="grid2">
+        <label>Model
+          <select id="whisper-model">
+            <option value="tiny">Fast</option>
+            <option value="base" selected>Balanced</option>
+            <option value="small">Accurate</option>
+          </select>
+        </label>
+        <label>Spoken language <select id="spoken-language"></select></label>
+      </div>
+      <label class="check"><input type="checkbox" id="translate-en" /> Translate to English <span class="pro">PRO</span></label>
+    </div>
+    <div id="gemini-opts" hidden>
+      <label>Caption language <select id="target-language"></select></label>
+      <p id="gemini-off" class="hint" hidden>Gemini isn't enabled on this server.</p>
+    </div>
+    <label>Words per caption
+      <select id="max-words">
+        <option value="1">1 word</option>
+        <option value="2" selected>2 words</option>
+        <option value="3">3 words</option>
+        <option value="4">4 words</option>
+      </select>
+    </label>
+    <button id="transcribe" class="primary">Transcribe active comp</button>
+    <div id="progress" class="progress" hidden><div></div></div>
+    <p id="status" class="hint" aria-live="polite"></p>
+  </section>
+
+  <section class="card" id="captions-card" hidden>
+    <div class="row between">
+      <h2>3 · Review captions</h2>
+      <span id="caption-count" class="hint"></span>
+    </div>
+    <div id="captions" class="captions"></div>
+  </section>
+
+  <section class="card">
+    <h2>4 · Style &amp; create layers</h2>
+    <div class="grid2">
+      <label>Preset <select id="preset"></select></label>
+      <label>Animation <select id="animation"></select></label>
+      <label>Text case
+        <select id="text-case">
+          <option value="">From preset</option>
+          <option value="uppercase">UPPERCASE</option>
+          <option value="normal">As spoken</option>
+          <option value="lowercase">lowercase</option>
+        </select>
+      </label>
+      <label>Vertical position <input id="y-offset" type="range" min="10" max="92" step="1" /></label>
+    </div>
+    <button id="create" class="primary" disabled>Create caption layers</button>
+    <p id="create-msg" class="hint"></p>
+  </section>
+
+  <footer class="hint">Layers are added to the active comp in one undo step (Edit › Undo).</footer>
+  <script src="panel.js"></script>
+</body>
+</html>

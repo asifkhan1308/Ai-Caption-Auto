@@ -6,6 +6,9 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss()],
+    // The on-device speech engine runs in an ES-module Web Worker.
+    worker: { format: 'es' as const },
+    optimizeDeps: { exclude: ['@huggingface/transformers'] },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
