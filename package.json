@@ -10,7 +10,9 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "license": "tsx scripts/license.ts",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "build:plugin": "node ae-plugin/build.mjs",
+    "package:plugin": "node ae-plugin/build.mjs --zip"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

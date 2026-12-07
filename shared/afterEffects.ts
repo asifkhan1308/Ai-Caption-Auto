@@ -19,6 +19,11 @@ export interface AEExportInput {
   fps: number;
   duration: number;
   projectName?: string;
+  /**
+   * Plugin mode: no alert dialogs; the script's completion value is
+   * "ok:<count>" or "error:<message>" for the panel to display.
+   */
+  silent?: boolean;
 }
 
 type RGB = [number, number, number];
@@ -170,6 +175,7 @@ export function generateAfterEffectsScript(input: AEExportInput): string {
     anim: style.animationType || "none",
     animDur: Math.max(0.05, style.animationDuration || 0.2),
     exit: !!style.exitTransition,
+    silent: !!input.silent,
   };
 
   return `/*
@@ -190,8 +196,8 @@ export function generateAfterEffectsScript(input: AEExportInput): string {
   var CAPS = ${toES3Literal(captions)};
 
   if (typeof app === "undefined" || !app.project) {
-    alert("Please run this script from Adobe After Effects (File > Scripts > Run Script File).");
-    return;
+    if (!CFG.silent) alert("Please run this script from Adobe After Effects (File > Scripts > Run Script File).");
+    return "error:Not running inside After Effects.";
   }
 
   app.beginUndoGroup("Caption Studio Pro — Import Captions");
@@ -381,9 +387,12 @@ export function generateAfterEffectsScript(input: AEExportInput): string {
       }
     }
 
-    alert("Caption Studio Pro: imported " + CAPS.length + " caption layers into \\"" + comp.name + "\\".");
+    if (!CFG.silent) alert("Caption Studio Pro: imported " + CAPS.length + " caption layers into \\"" + comp.name + "\\".");
+    return "ok:" + CAPS.length;
   } catch (err) {
-    alert("Caption import failed: " + err.toString() + (err.line ? " (line " + err.line + ")" : ""));
+    var why = err.toString() + (err.line ? " (line " + err.line + ")" : "");
+    if (!CFG.silent) alert("Caption import failed: " + why);
+    return "error:" + why;
   } finally {
     app.endUndoGroup();
   }

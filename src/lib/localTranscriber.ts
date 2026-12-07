@@ -9,37 +9,7 @@ export const LOCAL_MODELS: { id: WhisperModelSize; label: string; size: string; 
   { id: "small", label: "Accurate", size: "~250 MB", note: "Best for accents & mixed languages" },
 ];
 
-/** Spoken languages offered for the on-device engine (Whisper codes). */
-export const SPOKEN_LANGUAGES: { code: string; name: string }[] = [
-  { code: "auto", name: "Auto-detect" },
-  { code: "en", name: "English" },
-  { code: "hi", name: "Hindi / Hinglish" },
-  { code: "ur", name: "Urdu" },
-  { code: "bn", name: "Bengali" },
-  { code: "ta", name: "Tamil" },
-  { code: "te", name: "Telugu" },
-  { code: "mr", name: "Marathi" },
-  { code: "gu", name: "Gujarati" },
-  { code: "pa", name: "Punjabi" },
-  { code: "es", name: "Spanish" },
-  { code: "pt", name: "Portuguese" },
-  { code: "fr", name: "French" },
-  { code: "de", name: "German" },
-  { code: "it", name: "Italian" },
-  { code: "nl", name: "Dutch" },
-  { code: "ru", name: "Russian" },
-  { code: "uk", name: "Ukrainian" },
-  { code: "pl", name: "Polish" },
-  { code: "tr", name: "Turkish" },
-  { code: "ar", name: "Arabic" },
-  { code: "fa", name: "Persian" },
-  { code: "id", name: "Indonesian" },
-  { code: "vi", name: "Vietnamese" },
-  { code: "th", name: "Thai" },
-  { code: "ja", name: "Japanese" },
-  { code: "ko", name: "Korean" },
-  { code: "zh", name: "Chinese" },
-];
+export { SPOKEN_LANGUAGES } from "./spokenLanguages";
 
 let worker: Worker | null = null;
 let busy = false;

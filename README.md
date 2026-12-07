@@ -18,7 +18,9 @@ Upload a video → speech recognition turns the audio into punchy, word-timed ca
 | Languages | Transcribes 90+ languages; translates **into English** | Better on Hinglish/mixed speech; translates into 40+ languages; custom phrasing prompts |
 | Setup | Nothing | Set `GEMINI_API_KEY` |
 
-The on-device model downloads once from Hugging Face's CDN (Fast ~40 MB, Balanced ~80 MB, Accurate ~250 MB) and is then cached by the browser. If `GEMINI_API_KEY` is set, users get a toggle to choose between the two engines.
+The on-device model downloads once from Hugging Face's CDN (Fast ~40 MB, Balanced ~80 MB, Accurate ~250 MB) and is then cached by the browser. The web app always shows both engines; Gemini is greyed out ("Not enabled") until `GEMINI_API_KEY` is set.
+
+The server can also run Whisper itself (same models, same Hugging Face download, cached on the server). The After Effects panel uses this, since AE panels can't run the browser engine well. It's on by default; set `SERVER_WHISPER=false` to turn it off. Server-side jobs run one at a time and count against the same plan quotas.
 
 ## Plans
 
@@ -80,10 +82,40 @@ The exported `.jsx` works in After Effects CC 2018+ (*File › Scripts › Run S
 
 Fonts are mapped to their PostScript names, and Arial is used if a font isn't installed. Everything is wrapped in a single undo step.
 
+## After Effects plugin (panel)
+
+`ae-plugin/` is a CEP panel for After Effects 2020+ (*Window › Extensions › Caption Studio Pro*). It talks to your Caption Studio server, so the same free/Pro plans and license keys apply:
+
+1. **Composition**: reads the active comp (size, fps, duration, audio layers).
+2. **Transcribe**: renders the comp's mixed audio through AE's render queue (a temporary WAV, or AIFF if no WAV template exists; other queued items are paused and restored), resamples it to 16 kHz and sends it to the server. Choose **Whisper** (free, any language, optional translate-to-English) or **Gemini** (when the server has a key).
+3. **Review**: edit or delete captions.
+4. **Create layers** (Pro): pick a preset, animation, text case and vertical position; the server generates the layer script and the panel runs it in the active comp as one undo step.
+
+Build and package:
+
+```bash
+PLUGIN_SERVER_URL=https://captions.example.com npm run build:plugin    # → ae-plugin/dist (unpacked extension)
+PLUGIN_SERVER_URL=https://captions.example.com npm run package:plugin  # → ae-plugin/caption-studio-pro-ae.zip
+```
+
+Users can change the server URL and enter their license key under *Account & server*.
+
+**Install for development:** enable unsigned extensions (`defaults write com.adobe.CSXS.11 PlayerDebugMode 1` on macOS, or registry key `HKCU\Software\Adobe\CSXS.11` → `PlayerDebugMode`=`1` on Windows; use the CSXS number for your AE version), then copy or symlink `ae-plugin/dist` to `~/Library/Application Support/Adobe/CEP/extensions/caption-studio-pro` (macOS) or `%APPDATA%\Adobe\CEP\extensions\caption-studio-pro` (Windows). Remote debugging is on port 8088.
+
+**Distribute:** sign the folder as a ZXP with Adobe's [ZXPSignCmd](https://github.com/Adobe-CEP/CEP-Resources/tree/master/ZXPSignCMD):
+
+```bash
+ZXPSignCmd -selfSignedCert US CA "Your Company" "Caption Studio Pro" <password> cert.p12
+ZXPSignCmd -sign ae-plugin/dist caption-studio-pro.zxp cert.p12 <password> -tsa http://timestamp.digicert.com
+```
+
+Sell the `.zxp` (or list it on Adobe Exchange); buyers install it with a ZXP installer and activate it with a Pro license from your site.
+
 ## Tests
 
 ```bash
-npm test       # WAV metering, colour/font mapping, AE script run against a mock AE DOM for every preset × animation
+npm test       # WAV metering, colour/font mapping, caption grouping, AE script against a mock AE DOM for every
+               # preset × animation, plugin audio decoding (WAV/AIFF, 8–32-bit, vs ffmpeg), host.jsx render-queue logic
 npm run lint   # TypeScript
 ```
 
@@ -98,7 +130,10 @@ server/wav.ts           WAV header duration parsing (for metering)
 shared/afterEffects.ts  After Effects .jsx generator
 src/workers/whisper.worker.ts  On-device Whisper speech recognition (Web Worker)
 src/lib/captionGrouping.ts     Word timings -> short 1–3 word captions
+server/whisper.ts       Server-side Whisper (used by the AE panel)
+shared/whisperLanguage.ts  Spoken-language detection shared by browser + server Whisper
 scripts/license.ts      License admin CLI
+ae-plugin/              After Effects CEP panel (manifest, host.jsx, panel UI, audio decoding, build script)
 src/pages/              Landing + checkout success pages
 src/App.tsx             Caption studio
 src/lib/account.ts      Client plan/license state

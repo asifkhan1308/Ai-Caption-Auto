@@ -22,6 +22,7 @@ import {
 } from "./server/stripe";
 import { generateAfterEffectsScript } from "./shared/afterEffects";
 import { wavDurationSeconds } from "./server/wav";
+import { transcribeOnServer, wavToFloat32 } from "./server/whisper";
 
 dotenv.config();
 
@@ -39,6 +40,21 @@ function appUrl(req: express.Request) {
     ? process.env.APP_URL
     : `${req.protocol}://${req.get("host")}`
   ).replace(/\/$/, "");
+}
+
+// CORS for the API so the After Effects panel (which runs from a local
+// file:// origin) can call it. Auth is via headers, never cookies, so a
+// wildcard origin doesn't expose anything.
+app.use("/api", (req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-License-Key, X-Client-Id");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+
+function serverWhisperEnabled() {
+  return process.env.SERVER_WHISPER !== "false";
 }
 
 // Stripe webhooks need the raw body for signature verification, so this
@@ -91,8 +107,13 @@ app.post("/api/transcribe", async (req, res) => {
   let refund: (() => void) | null = null;
   try {
     const { audio, mimeType, promptContext, targetLanguage } = req.body;
+    // "gemini" (cloud, default) or "whisper" (runs on this server; used by the AE plugin)
+    const engine = req.body.engine === "whisper" ? "whisper" : "gemini";
 
-    if (!cloudTranscriptionEnabled()) {
+    if (engine === "whisper" && !serverWhisperEnabled()) {
+      return res.status(503).json({ error: "Server-side Whisper is disabled on this server.", code: "whisper_unavailable" });
+    }
+    if (engine === "gemini" && !cloudTranscriptionEnabled()) {
       return res.status(503).json({
         error: "Cloud transcription isn't configured on this server. Use the on-device engine instead.",
         code: "cloud_unavailable",
@@ -122,11 +143,27 @@ app.post("/api/transcribe", async (req, res) => {
 
     const entitlement = resolveEntitlement(req);
     const wantsTranslation =
-      Boolean(targetLanguage) &&
-      targetLanguage !== "original" &&
-      targetLanguage !== "Original Spoken Language";
+      engine === "whisper"
+        ? req.body.translate === true
+        : Boolean(targetLanguage) &&
+          targetLanguage !== "original" &&
+          targetLanguage !== "Original Spoken Language";
     assertCanTranscribe(entitlement, audioSeconds, { translating: wantsTranslation });
     refund = reserveTranscription(entitlement, audioSeconds);
+
+    if (engine === "whisper") {
+      const model = ["tiny", "base", "small"].includes(req.body.whisperModel) ? req.body.whisperModel : "base";
+      const maxWords = Math.min(4, Math.max(1, Number(req.body.maxWords) || 2));
+      const language = typeof req.body.language === "string" ? req.body.language.slice(0, 8) : "auto";
+      const result = await transcribeOnServer(wavToFloat32(Buffer.from(audio, "base64")), {
+        model,
+        language,
+        translate: wantsTranslation,
+        maxWords,
+      });
+      refund = null;
+      return res.json({ transcript: result.captions, language: result.language, usage: usageSummary(entitlement) });
+    }
 
     // Free plan uses the default phrasing; custom instructions are a Pro perk.
     const effectivePrompt = entitlement.plan.customPrompt
@@ -342,7 +379,12 @@ setInterval(() => {
 
 app.get("/api/config", (_req, res) => {
   const plans = getPlans();
-  res.json({ plans, checkoutEnabled: stripeEnabled(), cloudTranscription: cloudTranscriptionEnabled() });
+  res.json({
+    plans,
+    checkoutEnabled: stripeEnabled(),
+    cloudTranscription: cloudTranscriptionEnabled(),
+    serverWhisper: serverWhisperEnabled(),
+  });
 });
 
 app.get("/api/me", (req, res) => {
@@ -415,6 +457,7 @@ app.post("/api/export/after-effects", (req, res) => {
       fps: Number(fps) || 30,
       duration: Number(duration) || 0,
       projectName: typeof projectName === "string" ? projectName : undefined,
+      silent: req.body?.silent === true,
     });
     res.setHeader("Content-Type", "application/javascript; charset=utf-8");
     res.send(script);
