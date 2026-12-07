@@ -40,3 +40,8 @@ test("segment-level fallback spreads words across the segment", () => {
   assert.equal(words[0].start, 2);
   assert.ok(Math.abs(words[2].end - 5) < 1e-9);
 });
+
+test("elisions stay attached to their word", () => {
+  const out = groupWords([w(" J", 0, 0.1), w("'adore,", 0.1, 0.5), w(" je", 0.6, 0.7), w(" n", 0.7, 0.8), w("'aime", 0.8, 1.0), w(" pas.", 1.0, 1.3)]);
+  assert.deepEqual(out.map((c) => c.text), ["J'adore,", "je n'aime", "pas."]);
+});

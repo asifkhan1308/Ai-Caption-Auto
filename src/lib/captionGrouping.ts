@@ -35,8 +35,13 @@ export function normalizeWords(words: TimedText[]): TimedText[] {
     let end = Number.isFinite(w.end) ? w.end : start + 0.3;
     if (out.length && start < out[out.length - 1].end) start = out[out.length - 1].end;
     if (end <= start) end = start + 0.12;
-    // A token that is pure punctuation belongs to the previous word.
-    if (/^[^\p{L}\p{N}]+$/u.test(text) && out.length) {
+    // Pure punctuation, and elision pieces like "'aime" (French j'aime,
+    // English don't), belong to the previous word.
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      (/^[^\p{L}\p{N}]+$/u.test(text) || /^['’]/.test(text) || /['’]$/.test(prev.text))
+    ) {
       out[out.length - 1].text += text;
       out[out.length - 1].end = Math.max(out[out.length - 1].end, end);
       continue;

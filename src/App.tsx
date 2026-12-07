@@ -2,7 +2,7 @@ import React, { useState, useRef } from "react";
 import { CaptionItem, PresetStyle, VideoMetadata } from "./types";
 import { DEFAULT_PRESETS } from "./constants/presets";
 import { decodeTo16kMono, extractWavAudio } from "./utils/audioExtractor";
-import { LOCAL_MODELS, transcribeLocally, WhisperModelSize } from "./lib/localTranscriber";
+import { LOCAL_MODELS, SPOKEN_LANGUAGES, transcribeLocally, WhisperModelSize } from "./lib/localTranscriber";
 import StyleSidebar from "./components/StyleSidebar";
 import VideoCanvasPreview from "./components/VideoCanvasPreview";
 import CaptionsEditor from "./components/CaptionsEditor";
@@ -103,6 +103,14 @@ export default function App() {
     setEnginePref(e);
     localStorage.setItem("csp.engine", e);
     if (e === "local" && targetLanguage !== "original" && targetLanguage !== "English") setTargetLanguage("original");
+  };
+  const [spokenLanguage, setSpokenLanguage] = useState<string>(
+    () => localStorage.getItem("csp.spokenLanguage") || "auto"
+  );
+  const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
+  const chooseSpokenLanguage = (code: string) => {
+    setSpokenLanguage(code);
+    localStorage.setItem("csp.spokenLanguage", code);
   };
   const chooseLocalModel = (m: WhisperModelSize) => {
     setLocalModel(m);
@@ -417,15 +425,18 @@ export default function App() {
         }
         claimId = claimData.claimId;
 
-        transcript = await transcribeLocally(pcm, {
+        const local = await transcribeLocally(pcm, {
           model: localModel,
           translateToEnglish: isTranslating,
+          language: spokenLanguage,
           onProgress: (stage, prog) => {
             setTranscribeStage(stage);
             // 20–95%: model download, then inference
             setTranscribeProgress(prog >= 100 ? 95 : 20 + Math.round(prog * 0.7));
           },
         });
+        transcript = local.captions;
+        setDetectedLanguage(spokenLanguage === "auto" ? local.language : null);
         if (transcript.length === 0) {
           throw new Error("No speech was detected in this clip.");
         }
@@ -687,19 +698,29 @@ export default function App() {
 
             {/* Speech engine picker */}
             <div className="flex flex-col gap-2">
-              {appConfig?.cloudTranscription && (
+              {appConfig && (
                 <div className="grid grid-cols-2 gap-1 p-1 bg-[#2C2C2E]/60 rounded-xl border border-white/[0.06]">
                   {(
                     [
-                      { id: "local", label: "On-device", sub: "Free · private", icon: Cpu },
-                      { id: "cloud", label: "Cloud AI", sub: "Best for Hinglish", icon: Cloud },
+                      { id: "local", label: "Whisper", sub: "On-device · free · private", icon: Cpu },
+                      {
+                        id: "cloud",
+                        label: "Gemini",
+                        sub: appConfig.cloudTranscription ? "Cloud · best for Hinglish" : "Not enabled",
+                        icon: Cloud,
+                      },
                     ] as const
                   ).map(({ id, label, sub, icon: Icon }) => (
                     <button
                       key={id}
                       type="button"
                       onClick={() => chooseEngine(id)}
-                      disabled={isTranscribing || isExporting}
+                      disabled={isTranscribing || isExporting || (id === "cloud" && !appConfig.cloudTranscription)}
+                      title={
+                        id === "cloud" && !appConfig.cloudTranscription
+                          ? "The site owner hasn't added a Gemini API key, so only on-device Whisper is available."
+                          : undefined
+                      }
                       className={`flex items-center justify-center gap-2 py-2 rounded-lg text-xs font-medium transition cursor-pointer disabled:opacity-50 ${
                         engine === id ? "bg-[#3A3A3C] text-[#F5F5F7]" : "text-[#86868B] hover:text-[#F5F5F7]"
                       }`}
@@ -737,6 +758,29 @@ export default function App() {
                         <span className="text-[10px] text-[#86868B]">{m.size} · {m.note}</span>
                       </button>
                     ))}
+                  </div>
+                  <div className="flex items-center gap-2 mt-1">
+                    <label htmlFor="spoken-language" className="text-xs font-medium text-[#86868B] whitespace-nowrap">
+                      Spoken language
+                    </label>
+                    <select
+                      id="spoken-language"
+                      value={spokenLanguage}
+                      onChange={(e) => chooseSpokenLanguage(e.target.value)}
+                      disabled={isTranscribing || isExporting}
+                      className="flex-1 bg-[#2C2C2E] border border-white/[0.08] text-[#F5F5F7] text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-[#0A84FF] cursor-pointer disabled:opacity-50"
+                    >
+                      {SPOKEN_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code} className="bg-[#1C1C1E]">
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                    {detectedLanguage && spokenLanguage === "auto" && (
+                      <span className="text-[11px] text-[#30D158] whitespace-nowrap">
+                        Detected: {SPOKEN_LANGUAGES.find((l) => l.code === detectedLanguage)?.name ?? detectedLanguage}
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] text-[#86868B]">The model downloads once, then works from cache.</p>
                 </div>
@@ -800,7 +844,7 @@ export default function App() {
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-medium text-[#86868B] flex items-center gap-1.5">
                   Phrasing & Dialect Instructions
-                  {engine === "local" && <span className="text-[10px] text-[#86868B]">(Cloud AI only)</span>}
+                  {engine === "local" && <span className="text-[10px] text-[#86868B]">(Gemini only)</span>}
                   {engine === "cloud" && !isPro && (
                     <button
                       type="button"
